@@ -1,4 +1,7 @@
 import sqlite3
+import secrets
+import threading
+import portal_modules
 import os
 import smtplib
 import psycopg2
@@ -16,9 +19,12 @@ from werkzeug.utils import secure_filename
 
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
 #DB_PATH = r"C:\Users\Jokatech\Desktop\dist\JayDB\jokatech_business.db"
-DB_PATH = os.path.join(BASE_DIR, "jokatech_business.db")
+DB_PATH = os.environ.get("JTEAM_SQLITE_PATH", os.path.join(BASE_DIR, "jokatech_business.db"))
 app = Flask(__name__)
-app.secret_key = "change-this-secret-key"
+if os.environ.get("RENDER") and not os.environ.get("SECRET_KEY"):
+    raise RuntimeError("Set a strong SECRET_KEY in Render before deploying this version.")
+app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER")))
 EMAIL_ENABLED = os.environ.get("EMAIL_ENABLED", "false").lower() == "true"
 print("EMAIL_ENABLED raw value:", repr(os.environ.get("EMAIL_ENABLED")))
 print("EMAIL_ENABLED parsed value:", EMAIL_ENABLED)
@@ -34,6 +40,7 @@ class DatabaseWrapper:
     def execute(self, query, params=()):
         if self.is_postgres:
             query = query.replace("?", "%s")
+            query = query.replace("TEXT DEFAULT CURRENT_TIMESTAMP", "TEXT DEFAULT (CURRENT_TIMESTAMP::text)")
             query = query.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
             cur = self.conn.cursor()
             cur.execute(query, params)
@@ -43,6 +50,9 @@ class DatabaseWrapper:
 
     def commit(self):
         self.conn.commit()
+
+    def rollback(self):
+        self.conn.rollback()
 
     def close(self):
         self.conn.close()
@@ -71,6 +81,20 @@ def send_email(to_email, subject, body, attachment_path=None, attachment_name=No
         return False
 
     try:
+        # Optional HTTPS provider; useful on Render plans blocking SMTP.
+        if os.environ.get("EMAIL_TRANSPORT", "smtp").lower() == "resend":
+            api_key = os.environ.get("RESEND_API_KEY")
+            sender = os.environ.get("FROM_EMAIL")
+            if not api_key or not sender or not to_email:
+                return False
+            payload = {"from": sender, "to": [to_email], "subject": subject, "text": body}
+            if attachment_path:
+                with open(attachment_path, "rb") as f:
+                    payload["attachments"] = [{"filename": attachment_name or os.path.basename(attachment_path),
+                                               "content": base64.b64encode(f.read()).decode("ascii")}]
+            response = requests.post("https://api.resend.com/emails",
+                headers={"Authorization": "Bearer " + api_key}, json=payload, timeout=25)
+            return response.ok
         smtp_server = os.environ.get("SMTP_SERVER")
         smtp_port = int(os.environ.get("SMTP_PORT", "587"))
         smtp_username = os.environ.get("SMTP_USERNAME")
@@ -154,8 +178,23 @@ def is_admin_user():
         and getattr(current_user, "is_admin", "No") == "Yes"
     )
 
+def ensure_column(db, table, definition):
+    # Table/column definitions are fixed developer constants.
+    column = definition.split()[0]
+    if db.is_postgres:
+        db.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {definition}")
+    else:
+        existing = db.execute(f"PRAGMA table_info({table})").fetchall()
+        if column.lower() not in {row["name"].lower() for row in existing}:
+            # SQLite cannot add a dynamic timestamp default to an existing table.
+            safe_definition = definition.replace(" DEFAULT CURRENT_TIMESTAMP", "")
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {safe_definition}")
+
+
 def setup_tables():
     db = get_db()
+    if db.is_postgres:
+        db.execute("SELECT pg_advisory_xact_lock(24122026)")
 
     db.execute("""
         CREATE TABLE IF NOT EXISTS clients (
@@ -166,10 +205,7 @@ def setup_tables():
             payment_status TEXT DEFAULT 'Unpaid'
         )
     """)
-    try:
-        db.execute("ALTER TABLE clients ADD COLUMN is_admin TEXT DEFAULT 'No'")
-    except sqlite3.OperationalError:
-        pass
+    ensure_column(db, "clients", "is_admin TEXT DEFAULT 'No'")
     db.execute("""
         CREATE TABLE IF NOT EXISTS trainings (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -180,10 +216,7 @@ def setup_tables():
             active TEXT DEFAULT 'Yes'
         )
     """)
-    try:
-        db.execute("ALTER TABLE trainings ADD COLUMN paypal_url TEXT")
-    except sqlite3.OperationalError:
-        pass
+    ensure_column(db, "trainings", "paypal_url TEXT")
     db.execute("""
         CREATE TABLE IF NOT EXISTS enrollments (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -206,15 +239,9 @@ def setup_tables():
         updated_at TEXT DEFAULT CURRENT_TIMESTAMP
     )
     """)
-    try:
-        db.execute("ALTER TABLE tickets ADD COLUMN created_at TEXT DEFAULT CURRENT_TIMESTAMP")
-    except sqlite3.OperationalError:
-        pass
+    ensure_column(db, "tickets", "created_at TEXT DEFAULT CURRENT_TIMESTAMP")
 
-    try:
-        db.execute("ALTER TABLE tickets ADD COLUMN updated_at TEXT DEFAULT CURRENT_TIMESTAMP")
-    except sqlite3.OperationalError:
-        pass
+    ensure_column(db, "tickets", "updated_at TEXT DEFAULT CURRENT_TIMESTAMP")
     db.execute("""
     CREATE TABLE IF NOT EXISTS ticket_messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -224,28 +251,9 @@ def setup_tables():
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
     )
     """)
-    try:
-        db.execute("ALTER TABLE ticket_messages ADD COLUMN created_at TEXT DEFAULT CURRENT_TIMESTAMP")
-    except sqlite3.OperationalError:
-        pass
-    try:
-        db.execute("ALTER TABLE ticket_messages ADD COLUMN sender_type TEXT")
-    except sqlite3.OperationalError:
-        pass
-    try:
-        db.execute("ALTER TABLE ticket_messages ADD COLUMN message TEXT")
-    except sqlite3.OperationalError:
-        pass
-
-    try:
-        db.execute("ALTER TABLE ticket_messages ADD COLUMN sender_type TEXT")
-    except sqlite3.OperationalError:
-        pass
-
-    try:
-        db.execute("ALTER TABLE ticket_messages ADD COLUMN created_at TEXT DEFAULT CURRENT_TIMESTAMP")
-    except sqlite3.OperationalError:
-        pass
+    ensure_column(db, "ticket_messages", "created_at TEXT DEFAULT CURRENT_TIMESTAMP")
+    ensure_column(db, "ticket_messages", "sender_type TEXT")
+    ensure_column(db, "ticket_messages", "message TEXT")
 
     db.execute("""
     CREATE TABLE IF NOT EXISTS AI_Image2Vid (
@@ -262,16 +270,19 @@ def setup_tables():
     )
     """)
     
-    try:
-        db.execute("ALTER TABLE AI_Image2Vid ADD COLUMN client_id INTEGER")
-    except sqlite3.OperationalError:
-        pass
+    ensure_column(db, "AI_Image2Vid", "client_id INTEGER")
 
-    try:
-        db.execute("ALTER TABLE AI_Image2Vid ADD COLUMN ticket_id INTEGER")
-    except sqlite3.OperationalError:
-        pass
+    ensure_column(db, "AI_Image2Vid", "ticket_id INTEGER")
 
+    ensure_column(db, "enrollments", "purchase_date TEXT")
+    db.execute("""CREATE TABLE IF NOT EXISTS software_tools (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, description TEXT,
+        version TEXT, price TEXT, paypal_url TEXT, file_url TEXT, file_hash TEXT,
+        active TEXT DEFAULT 'Yes')""")
+    db.execute("""CREATE TABLE IF NOT EXISTS software_access (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, client_id INTEGER,
+        software_id INTEGER, access_granted TEXT DEFAULT 'No')""")
+    portal_modules.setup(db)
     db.commit()
 def notify_portal_activity(
     event,
@@ -298,7 +309,7 @@ def notify_portal_activity(
                 "product": product,
                 "status": status,
                 "notify_client": notify_client,
-                "password_hash": password_hash
+                "password_hash": ""
             },
             timeout=10
         )
@@ -385,9 +396,17 @@ def notify_ticket_activity(
     except Exception as error:
         print("Ticket backup failed:", error)
         return False  
+_schema_ready = False
+_schema_lock = threading.Lock()
+
 @app.before_request
 def before_request():
-    setup_tables()
+    global _schema_ready
+    if not _schema_ready:
+        with _schema_lock:
+            if not _schema_ready:
+                setup_tables()
+                _schema_ready = True
 
 
 @app.route("/")
@@ -470,7 +489,8 @@ def register():
             flash("Account created. You can log in now.")
             return redirect(url_for("login"))
 
-        except sqlite3.IntegrityError:
+        except (sqlite3.IntegrityError, psycopg2.IntegrityError):
+            db.rollback()
             flash("That email address is already registered.")
 
     return render_template("login.html", register=True)
@@ -561,9 +581,9 @@ def new_ticket():
         cursor = db.execute("""
             INSERT INTO tickets 
             (client_id, subject, category, priority, description)
-            VALUES (?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?) RETURNING id
         """, (current_user.id, subject, category, priority, description))
-        ticket_id = cursor.lastrowid
+        ticket_id = cursor.fetchone()["id"]
         db.commit()
     
         notify_ticket_activity(
@@ -622,7 +642,7 @@ def ai_video_request():
         cursor = db.execute("""
             INSERT INTO tickets
             (client_id, subject, category, priority, status, description)
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?) RETURNING id
         """, (
             current_user.id,
             "AI Image-to-Video Request",
@@ -632,7 +652,7 @@ def ai_video_request():
             anim_prompt
         ))
 
-        ticket_id = cursor.lastrowid
+        ticket_id = cursor.fetchone()["id"]
 
         db.execute("""
             INSERT INTO AI_Image2Vid
@@ -933,5 +953,7 @@ def logout():
     return redirect(url_for("login"))
 
 
+portal_modules.install(app, get_db, is_admin_user, send_email)
+
 if __name__ == "__main__":
-    app.run(debug=True)
+    app.run(debug=False)

@@ -1,6 +1,1 @@
-<h1>Admin Dashboard</h1>
-
-<p><a href="/admin/clients">Manage Clients</a></p>
-<p><a href="/admin/tickets">Manage Tickets</a></p>
-<p><a href="/admin/members">View Registered Members</a></p>
-<p><a href="/dashboard">Back to Client Dashboard</a></p>
+{% extends 'operations/base.html' %}{% block content %}<h1>Administration</h1><p class="sub">Manage J-Team business operations.</p><div class="grid">{% for title,desc,endpoint in [('PayMeNow billing','Create, review and email billing documents.','operations.billing'),('Onboarding','Build and assign training lessons.','operations.onboarding_admin'),('Manage clients','Access clients and training grants.','admin_clients'),('Manage tickets','Review support tickets.','admin_tickets'),('Registered members','View portal membership.','admin_members'),('Client dashboard','View client navigation.','dashboard')] %}<a class="card navcard" href="{{ url_for(endpoint) }}"><h2>{{ title }}</h2><p>{{ desc }}</p></a>{% endfor %}</div>{% endblock %}
