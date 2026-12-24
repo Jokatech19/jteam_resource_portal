@@ -1,0 +1,8 @@
+{% extends 'operations/base.html' %}{% block title %}Work order{% endblock %}{% block content %}
+<a href="{{ url_for('operations.work_orders') }}">All incoming work orders</a>
+<div class="row spread"><div><h1>WO-{{ order.id[:10]|upper }}</h1><p class="sub">{{ order.request_type }} · Received {{ order.received_at[:10] }}</p></div><a class="btn" href="{{ url_for('operations.compose',work_order_id=order.id) }}">Prepare billing document</a></div>
+{% if order.request_type=='Free consultation' %}<p class="warning">Free consultation request. The billing draft starts at zero; confirm separate paid work before charging.</p>{% endif %}
+<div class="card"><h2>Contact</h2><p>{{ order.customer or 'Name not provided' }}<br>{{ order.respondent_email }}<br>{{ order.phone }}<br><span class="pre">{{ order.address }}</span></p><p><strong>Request:</strong> {{ order.service }}<br><strong>Date:</strong> {{ order.request_date or 'Not supplied' }}</p></div>
+<div class="card"><h2>Form responses</h2>{% for a in order.answers %}<div><strong>{{ a.title }}</strong><p class="pre">{{ a.answer or 'Not answered' }}</p></div>{% else %}<p>No additional answers.</p>{% endfor %}</div>
+<div class="card scroll"><h2>Billing documents</h2><table><tr><th>Document</th><th>Customer</th><th>Total</th></tr>{% for d in docs %}<tr><td><a href="{{ url_for('operations.detail',doc_id=d.id) }}">{{ d.kind }} · {{ d.id[:10]|upper }}</a></td><td>{{ d.customer }}</td><td>${{ d.total }}</td></tr>{% else %}<tr><td colspan="3">No billing documents prepared yet.</td></tr>{% endfor %}</table></div>
+{% endblock %}

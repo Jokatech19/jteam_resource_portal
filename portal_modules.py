@@ -11,7 +11,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from functools import wraps
 from xml.sax.saxutils import escape
 
-from flask import Blueprint, abort, flash, redirect, render_template, request, send_file, session, url_for
+from flask import Blueprint, abort, flash, jsonify, redirect, render_template, request, send_file, session, url_for
 from flask_login import current_user, login_required
 from reportlab.lib import colors
 from reportlab.lib.styles import getSampleStyleSheet
@@ -20,6 +20,7 @@ from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, Tabl
 
 bp = Blueprint("operations", __name__)
 TYPES = ("Estimate", "Invoice", "Receipt")
+SERVICE_FORM_ID = "1I5IkOKbIb7pjblcxxJj4gsMAPU6mkHul_LgSiTfzPgM"
 TRACKS = ("Client orientation", "Technician onboarding", "J-Team operations", "PayMeNow", "IT & security")
 CENT = Decimal("0.01")
 DEFAULTS = {"business":"J-Team Resource", "email":"", "address":"", "labor_rate":"50.82", "mileage_rate":"0.60"}
@@ -43,7 +44,13 @@ def setup(db):
           resource_url TEXT NOT NULL DEFAULT '', question TEXT NOT NULL DEFAULT '', answer TEXT NOT NULL DEFAULT '')""",
         """CREATE TABLE IF NOT EXISTS jt_assignments (
           client_id INTEGER NOT NULL, lesson_id TEXT NOT NULL, completed_at TEXT,
-          PRIMARY KEY(client_id, lesson_id))"""
+          PRIMARY KEY(client_id, lesson_id))""",
+        """CREATE TABLE IF NOT EXISTS jt_work_orders (
+          id TEXT PRIMARY KEY, form_id TEXT NOT NULL, response_id TEXT NOT NULL,
+          received_at TEXT NOT NULL, payload TEXT NOT NULL,
+          UNIQUE(form_id, response_id))""",
+        """CREATE TABLE IF NOT EXISTS jt_work_order_documents (
+          work_order_id TEXT NOT NULL, document_id TEXT PRIMARY KEY)"""
     ):
         db.execute(sql)
 
@@ -70,6 +77,9 @@ def context():
 
 @bp.before_request
 def protect_post():
+    # The dedicated server-to-server route checks its own bearer secret.
+    if request.endpoint == "operations.receive_work_order":
+        return
     if request.method == "POST":
         expected = session.get("operations_csrf")
         supplied = request.form.get("csrf", "")
@@ -187,6 +197,137 @@ def delete_catalog(item_id):
     flash("Catalog item removed; existing documents are unchanged.")
     return redirect(url_for(".catalog"))
 
+# Google Form intake: no invoice creation, charges or email on submission.
+def form_value(value):
+    if value is None:
+        return ""
+    if isinstance(value, list):
+        return "; ".join(form_value(v) for v in value)
+    if isinstance(value, (str, int, float, bool)):
+        return str(value)
+    return json.dumps(value, ensure_ascii=False)
+
+def normalize_work_order(data):
+    if not isinstance(data, dict) or data.get("form_id") != SERVICE_FORM_ID:
+        raise ValueError("Unknown form ID.")
+    response_id = data.get("response_id")
+    if not isinstance(response_id, str) or not 1 <= len(response_id) <= 240:
+        raise ValueError("Invalid response ID.")
+    raw = data.get("answers")
+    # Also accept the earlier title-to-answer object; a list preserves duplicate titles.
+    if isinstance(raw, dict):
+        raw = [{"title": k, "answer": v} for k, v in raw.items()]
+    if not isinstance(raw, list) or len(raw) > 100:
+        raise ValueError("Expected up to 100 form answers.")
+    answers = []
+    for entry in raw:
+        if not isinstance(entry, dict) or not isinstance(entry.get("title"), str) or len(entry["title"]) > 500:
+            raise ValueError("Invalid form answer.")
+        answer = form_value(entry.get("answer"))
+        if len(answer) > 8000:
+            raise ValueError("A form answer is too long.")
+        answers.append({"title": entry["title"], "answer": answer})
+    fields = {}
+    for entry in answers:
+        key = " ".join(entry["title"].strip().lower().split())
+        if key not in fields:
+            fields[key] = entry["answer"].strip()
+    def pick(*names):
+        for name in names:
+            if fields.get(name):
+                return fields[name]
+        return ""
+    email = data.get("respondent_email") or pick("email", "email address", "customer email")
+    if not isinstance(email, str):
+        raise ValueError("Invalid respondent email.")
+    email = email.strip()
+    if len(email) > 254:
+        raise ValueError("Email is too long.")
+    validate_email(email)
+    service = pick("which service will you choose", "service requested", "service")
+    request_type = "Review required"
+    if "free" in service.casefold() and "consultation" in service.casefold():
+        request_type = "Free consultation"
+    elif "it service" in service.casefold():
+        request_type = "Paid IT service"
+    return {
+        "form_id": SERVICE_FORM_ID, "response_id": response_id,
+        "respondent_email": email, "service": service, "request_type": request_type,
+        "request_date": pick("date of request", "request date"),
+        "customer": pick("customer name", "full name", "name", "client name", "company name", "business name")[:150],
+        "phone": pick("phone", "phone number", "contact number", "telephone")[:80],
+        "address": pick("address", "service location", "service address", "billing address")[:600],
+        "description": pick("description", "work description", "service description", "describe your issue", "description of issue"),
+        "answers": answers,
+    }
+
+@bp.route("/api/work-orders", methods=["POST"])
+def receive_work_order():
+    secret = os.environ.get("PORTAL_WEBHOOK_SECRET", "")
+    if len(secret) < 32:
+        return jsonify(error="Webhook is not configured."), 503
+    authorization = request.headers.get("Authorization", "")
+    if not secrets.compare_digest(authorization.encode("utf-8"), ("Bearer " + secret).encode("utf-8")):
+        return jsonify(error="Unauthorized"), 401
+    if (request.content_length is None or request.content_length > 131072):
+        return jsonify(error="Request too large or missing content length"), 413
+    if not request.is_json:
+        return jsonify(error="Expected JSON"), 415
+    try:
+        data = normalize_work_order(request.get_json(silent=True))
+    except (ValueError, RecursionError, TypeError) as exc:
+        return jsonify(error=str(exc) if isinstance(exc, ValueError) else "Invalid JSON payload"), 400
+    db = _db()
+    order_id = uuid.uuid4().hex
+    cursor = db.execute("""INSERT INTO jt_work_orders(id,form_id,response_id,received_at,payload)
+        VALUES (?,?,?,?,?) ON CONFLICT(form_id,response_id) DO NOTHING""",
+        (order_id,SERVICE_FORM_ID,data["response_id"],now(),json.dumps(data,ensure_ascii=False)))
+    created = cursor.rowcount == 1
+    row = db.execute("SELECT id FROM jt_work_orders WHERE form_id=? AND response_id=?",
+        (SERVICE_FORM_ID,data["response_id"])).fetchone()
+    db.commit()
+    return jsonify(status="received" if created else "already_received",work_order_id=row["id"]), 201 if created else 200
+
+def unpack_order(row):
+    return {**dict(row), **json.loads(row["payload"])}
+
+def get_order(order_id):
+    row = _db().execute("SELECT * FROM jt_work_orders WHERE id=?", (order_id,)).fetchone()
+    if not row:
+        abort(404)
+    return unpack_order(row)
+
+@bp.route("/work-orders")
+@admin_only
+def work_orders():
+    rows = _db().execute("""SELECT w.*, (SELECT COUNT(*) FROM jt_work_order_documents d
+        WHERE d.work_order_id=w.id) AS document_count FROM jt_work_orders w ORDER BY received_at DESC""").fetchall()
+    return render_template("operations/work_orders.html",orders=[unpack_order(r) for r in rows])
+
+@bp.route("/work-orders/<order_id>")
+@admin_only
+def work_order_detail(order_id):
+    order = get_order(order_id)
+    rows = _db().execute("""SELECT d.* FROM jt_documents d JOIN jt_work_order_documents l ON d.id=l.document_id
+        WHERE l.work_order_id=? ORDER BY d.created_at DESC""",(order_id,)).fetchall()
+    return render_template("operations/work_order_detail.html",order=order,docs=[document(r) for r in rows])
+
+def order_defaults(order):
+    description = []
+    if order["service"]:
+        description.append("Requested service: " + order["service"])
+    if order["request_date"]:
+        description.append("Date of request: " + order["request_date"])
+    if order["description"]:
+        description.append(order["description"])
+    if order["request_type"] == "Free consultation":
+        description.append("Free consultation request; do not bill unless a separate paid service is authorized.")
+    # Preserve all raw form answers in the administrator-only work order, not on the customer PDF.
+    return {"customer":order["customer"],"email":order["respondent_email"],
+            "phone":order["phone"],"address":order["address"],
+            "description":"\n".join(description)[:4000],
+            "work_order":"WO-"+order["id"][:10].upper()}
+
 @bp.route("/billing/new", methods=["GET","POST"])
 @bp.route("/billing/<doc_id>/edit", methods=["GET","POST"])
 @admin_only
@@ -197,6 +338,15 @@ def compose(doc_id=None):
     form = old or {"kind":"Estimate","customer":"","email":"","phone":"","address":"","description":"","work_order":"",
                    "issue_date":date.today().isoformat(),"due_date":"","notes":"Thank you for your business.",
                    "hours":"0","miles":"0","late_days":"0","paid":"0","items":[],"client_id":None}
+    # The import ID is held in the form, not derived from customer-provided titles.
+    source_id = request.form.get("source_order_id","") if request.method=="POST" else request.args.get("work_order_id","")
+    linked_order = get_order(source_id) if source_id and not old else None
+    if old:
+        link = _db().execute("SELECT work_order_id FROM jt_work_order_documents WHERE document_id=?", (doc_id,)).fetchone()
+        if link:
+            linked_order = get_order(link["work_order_id"])
+    if linked_order and not old and request.method=="GET":
+        form.update(order_defaults(linked_order))
     if request.method == "POST":
         try:
             form = {key: text_field(key, limit, req) for key,limit,req in (
@@ -228,6 +378,8 @@ def compose(doc_id=None):
             calc = calculate(form["hours"],form["miles"],form["late_days"],seller["labor_rate"],seller["mileage_rate"],rows,form["paid"])
             if form["kind"] == "Receipt" and Decimal(calc["paid"]) <= 0:
                 raise ValueError("A receipt requires a positive amount actually received.")
+            if linked_order and linked_order["request_type"] == "Free consultation" and Decimal(calc["total"]) > 0 and request.form.get("authorized_paid_work") != "yes":
+                raise ValueError("This was a free consultation. Confirm separately authorized paid work before adding charges.")
             form.update(calc)
             payload = {**form,"seller":seller}
             payload.pop("client_id",None)
@@ -239,12 +391,15 @@ def compose(doc_id=None):
                 doc_id=uuid.uuid4().hex
                 db.execute("INSERT INTO jt_documents(id,client_id,kind,payload,created_at) VALUES (?,?,?,?,?)",
                        (doc_id,form["client_id"],form["kind"],json.dumps(payload),now()))
+            if linked_order and not old:
+                db.execute("INSERT INTO jt_work_order_documents(work_order_id,document_id) VALUES (?,?)",
+                    (linked_order["id"],doc_id))
             db.commit()
             flash("Draft saved. Review before sharing or emailing.")
             return redirect(url_for(".detail",doc_id=doc_id))
         except (ValueError, InvalidOperation) as e: flash(str(e))
     return render_template("operations/compose.html", form=form,cfg=old["seller"] if old else cfg,clients=clients(),
-                           catalog=_db().execute("SELECT * FROM jt_service_catalog ORDER BY label").fetchall(),doc_id=doc_id)
+                           catalog=_db().execute("SELECT * FROM jt_service_catalog ORDER BY label").fetchall(),doc_id=doc_id,linked_order=linked_order)
 
 @bp.route("/billing/<doc_id>")
 @login_required
