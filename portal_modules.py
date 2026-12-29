@@ -443,6 +443,21 @@ def pdf(doc_id):
     return send_file(io.BytesIO(pdf_bytes(doc)),mimetype="application/pdf",as_attachment=True,
                      download_name=f'{doc["kind"]}-{doc_id[:10]}.pdf',max_age=0)
 
+@bp.route("/billing/<doc_id>/export/<fmt>")
+@admin_only
+def export_billing(doc_id, fmt):
+    from billing_exports import csv_bytes, json_bytes
+    doc = get_document(doc_id, True)
+    if fmt not in ("csv", "json"):
+        abort(404)
+    data = csv_bytes(doc) if fmt == "csv" else json_bytes(doc)
+    response = send_file(io.BytesIO(data),
+        mimetype="text/csv" if fmt == "csv" else "application/json",
+        as_attachment=True, download_name=f'{doc["kind"]}-{doc_id[:10]}.{fmt}', max_age=0)
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
 @bp.route("/billing/<doc_id>/share", methods=["POST"])
 @admin_only
 def share(doc_id):
