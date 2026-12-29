@@ -9,6 +9,7 @@ import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from functools import wraps
+import csv
 from xml.sax.saxutils import escape
 
 from flask import Blueprint, abort, flash, jsonify, redirect, render_template, request, send_file, session, url_for
@@ -21,6 +22,9 @@ from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, Tabl
 bp = Blueprint("operations", __name__)
 TYPES = ("Estimate", "Invoice", "Receipt")
 SERVICE_FORM_ID = "1I5IkOKbIb7pjblcxxJj4gsMAPU6mkHul_LgSiTfzPgM"
+TECH_EXAM_FORM_ID = "1X0uNphmFWIWpUvOP9lj1GUakUtSWLJ3d37AtZZ15iXk"
+TECH_EXAM_URL = "https://docs.google.com/forms/d/e/1FAIpQLSfZFzANMFXZKpqxCUk9Y9vMs6uRxxPUwmhLQGlbnyS5YsXBpg/viewform?usp=dialog"
+TECH_EXAM_MAX = Decimal("4")
 TRACKS = ("Client orientation", "Technician onboarding", "J-Team operations", "PayMeNow", "IT & security")
 CENT = Decimal("0.01")
 DEFAULTS = {"business":"J-Team Resource", "email":"", "address":"", "labor_rate":"50.82", "mileage_rate":"0.60"}
@@ -50,7 +54,14 @@ def setup(db):
           received_at TEXT NOT NULL, payload TEXT NOT NULL,
           UNIQUE(form_id, response_id))""",
         """CREATE TABLE IF NOT EXISTS jt_work_order_documents (
-          work_order_id TEXT NOT NULL, document_id TEXT PRIMARY KEY)"""
+          work_order_id TEXT NOT NULL, document_id TEXT PRIMARY KEY)""",
+        """CREATE TABLE IF NOT EXISTS jt_exam_config (
+          form_id TEXT PRIMARY KEY, lesson_id TEXT NOT NULL UNIQUE)""",
+        """CREATE TABLE IF NOT EXISTS jt_exam_attempts (
+          form_id TEXT NOT NULL, response_id TEXT NOT NULL, email TEXT NOT NULL,
+          submitted_at TEXT NOT NULL, received_at TEXT NOT NULL, client_id INTEGER,
+          suggested_score TEXT, score TEXT, reviewed_at TEXT, reviewer_id INTEGER,
+          PRIMARY KEY(form_id,response_id))"""
     ):
         db.execute(sql)
 
@@ -78,7 +89,7 @@ def context():
 @bp.before_request
 def protect_post():
     # The dedicated server-to-server route checks its own bearer secret.
-    if request.endpoint == "operations.receive_work_order":
+    if request.endpoint in ("operations.receive_work_order", "operations.receive_exam_result"):
         return
     if request.method == "POST":
         expected = session.get("operations_csrf")
@@ -505,24 +516,28 @@ def email(doc_id):
 @bp.route("/onboarding")
 @login_required
 def onboarding():
-    rows=_db().execute("""SELECT l.id,l.track,l.title,l.content,a.completed_at FROM jt_assignments a
-        JOIN jt_lessons l ON l.id=a.lesson_id WHERE a.client_id=? ORDER BY l.track,l.title""",(current_user.id,)).fetchall()
+    rows=_db().execute("""SELECT l.id,l.track,l.title,l.content,a.completed_at,e.form_id AS exam_form_id FROM jt_assignments a
+        JOIN jt_lessons l ON l.id=a.lesson_id LEFT JOIN jt_exam_config e ON e.lesson_id=l.id WHERE a.client_id=? ORDER BY l.track,l.title""",(current_user.id,)).fetchall()
     return render_template("operations/onboarding.html",lessons=rows,done=sum(bool(r["completed_at"]) for r in rows))
 
 @bp.route("/onboarding/<lesson_id>", methods=["GET","POST"])
 @login_required
 def lesson(lesson_id):
     db=_db()
-    row=db.execute("""SELECT l.*,a.completed_at FROM jt_assignments a JOIN jt_lessons l
-        ON l.id=a.lesson_id WHERE a.client_id=? AND l.id=?""",(current_user.id,lesson_id)).fetchone()
+    row=db.execute("""SELECT l.*,a.completed_at,e.form_id AS exam_form_id FROM jt_assignments a JOIN jt_lessons l
+        ON l.id=a.lesson_id LEFT JOIN jt_exam_config e ON e.lesson_id=l.id WHERE a.client_id=? AND l.id=?""",(current_user.id,lesson_id)).fetchone()
     if not row: abort(404)
     if request.method=="POST":
+        if row["exam_form_id"]:
+            abort(403, "Examination completion requires a reviewed passing grade.")
         if row["question"] and request.form.get("answer","").strip().casefold()!=row["answer"].strip().casefold():
             flash("Try the knowledge check again.")
         else:
             db.execute("UPDATE jt_assignments SET completed_at=? WHERE client_id=? AND lesson_id=?",(now(),current_user.id,lesson_id));db.commit()
             flash("Lesson completed.");return redirect(url_for(".onboarding"))
-    return render_template("operations/lesson.html",lesson=row)
+    attempts = db.execute("""SELECT submitted_at,score,reviewed_at FROM jt_exam_attempts
+        WHERE form_id=? AND client_id=? ORDER BY submitted_at DESC""",(row["exam_form_id"],current_user.id)).fetchall() if row["exam_form_id"] else []
+    return render_template("operations/lesson.html",lesson=row,attempts=attempts,exam_url=TECH_EXAM_URL)
 
 @bp.route("/admin/onboarding",methods=["GET","POST"])
 @admin_only
@@ -544,7 +559,8 @@ def onboarding_admin():
     lessons=db.execute("SELECT * FROM jt_lessons ORDER BY track,title").fetchall()
     progress=db.execute("""SELECT c.name,c.email,l.title,l.track,a.completed_at FROM jt_assignments a
         JOIN clients c ON c.id=a.client_id JOIN jt_lessons l ON l.id=a.lesson_id ORDER BY c.name,l.track,l.title""").fetchall()
-    return render_template("operations/onboarding_admin.html",tracks=TRACKS,lessons=lessons,clients=clients(),progress=progress)
+    return render_template("operations/onboarding_admin.html",tracks=TRACKS,lessons=lessons,clients=clients(),progress=progress,
+                           exam_config=exam_config(),exam_url=TECH_EXAM_URL)
 
 @bp.route("/admin/onboarding/assign",methods=["POST"])
 @admin_only
@@ -582,3 +598,167 @@ def starters():
                    (lesson_id,track,title,content,"",question,answer))
     db.commit(); flash("Starter lessons added. Assign them to the appropriate accounts.")
     return redirect(url_for(".onboarding_admin"))
+
+# Technician exam v1. Google reports submissions; only reviewed scores count.
+def exam_config():
+    return _db().execute("SELECT * FROM jt_exam_config WHERE form_id=?", (TECH_EXAM_FORM_ID,)).fetchone()
+
+def exam_score(value):
+    if value is None or isinstance(value, bool):
+        raise ValueError("Enter a score from 0 to 4.")
+    score = number(value, "Exam score")
+    if score > TECH_EXAM_MAX:
+        raise ValueError("Exam score must be between 0 and 4 points.")
+    return str(score.normalize()) if score else "0"
+
+def assigned_exam_account(config,email):
+    matches = _db().execute("""SELECT c.id FROM clients c JOIN jt_assignments a ON a.client_id=c.id
+        WHERE a.lesson_id=? AND LOWER(TRIM(c.email))=?""",(config["lesson_id"],email)).fetchall()
+    return matches[0]["id"] if len(matches)==1 else None
+
+@bp.route("/admin/onboarding/technician-exam", methods=["POST"])
+@admin_only
+def activate_technician_exam():
+    if exam_config():
+        flash("The technician examination is already configured.")
+        return redirect(url_for(".onboarding_admin"))
+    db = _db()
+    selected = request.form.get("lesson_id","")
+    if request.form.get("confirm") != "yes":
+        abort(400,"Confirm activation first.")
+    if selected:
+        row = db.execute("SELECT * FROM jt_lessons WHERE id=?", (selected,)).fetchone()
+        if not row or row["track"] != "Technician onboarding":
+            abort(400,"Choose an existing technician onboarding lesson.")
+        db.execute("UPDATE jt_lessons SET resource_url=? WHERE id=?", (TECH_EXAM_URL,selected))
+        # Old self-attested completions are not exam evidence.
+        db.execute("UPDATE jt_assignments SET completed_at=NULL WHERE lesson_id=?", (selected,))
+    else:
+        selected = uuid.uuid4().hex
+        db.execute("""INSERT INTO jt_lessons(id,track,title,content,resource_url,question,answer)
+           VALUES (?,?,?,?,?,?,?)""",(selected,"Technician onboarding","Technician Competency Examination",
+          "Complete the Google Forms examination using the Google account email registered in your portal. All four points are required. An administrator reviews the final score.",TECH_EXAM_URL,"",""))
+    db.execute("INSERT INTO jt_exam_config(form_id,lesson_id) VALUES (?,?)",(TECH_EXAM_FORM_ID,selected))
+    db.commit()
+    flash("Technician examination activated. Assign it to technician accounts.")
+    return redirect(url_for(".onboarding_admin"))
+
+@bp.route("/api/exam-results",methods=["POST"])
+def receive_exam_result():
+    secret = os.environ.get("EXAM_WEBHOOK_SECRET","")
+    if len(secret)<32:
+        return jsonify(error="Exam webhook is not configured"),503
+    if not secrets.compare_digest(request.headers.get("Authorization","").encode(),("Bearer "+secret).encode()):
+        return jsonify(error="Unauthorized"),401
+    if request.content_length is None or request.content_length>16384:
+        return jsonify(error="Invalid request size"),413
+    if not request.is_json:
+        return jsonify(error="Expected JSON"),415
+    data = request.get_json(silent=True)
+    if not isinstance(data,dict) or data.get("form_id")!=TECH_EXAM_FORM_ID:
+        return jsonify(error="Unknown exam form"),400
+    config = exam_config()
+    if not config:
+        return jsonify(error="Activate the technician exam in onboarding administration"),409
+    if data.get("probe") is True:
+        return jsonify(status="ready"),200
+    try:
+        rid=data.get("response_id"); email=data.get("respondent_email"); submitted=data.get("submitted_at")
+        if not isinstance(rid,str) or not 1<=len(rid)<=240: raise ValueError("Invalid response ID")
+        if not isinstance(email,str) or not email.strip() or len(email)>254: raise ValueError("Missing respondent email")
+        email=email.strip().lower()
+        validate_email(email)
+        if not isinstance(submitted,str) or len(submitted)>40: raise ValueError("Invalid submission date")
+        timestamp=datetime.fromisoformat(submitted.replace("Z","+00:00"))
+        if timestamp.tzinfo is None: raise ValueError("Submission date must include timezone")
+        submitted=timestamp.astimezone(timezone.utc).isoformat(timespec="milliseconds")
+        candidate=exam_score(data["suggested_score"]) if data.get("suggested_score") is not None else None
+    except (ValueError,TypeError,OverflowError,InvalidOperation) as exc:
+        return jsonify(error=str(exc)),400
+    db=_db()
+    account=assigned_exam_account(config,email)
+    cur=db.execute("""INSERT INTO jt_exam_attempts(form_id,response_id,email,submitted_at,received_at,client_id,suggested_score)
+        VALUES (?,?,?,?,?,?,?) ON CONFLICT(form_id,response_id) DO NOTHING""",
+        (TECH_EXAM_FORM_ID,rid,email,submitted,now(),account,candidate))
+    created=cur.rowcount==1
+    old=db.execute("SELECT * FROM jt_exam_attempts WHERE form_id=? AND response_id=?",(TECH_EXAM_FORM_ID,rid)).fetchone()
+    if old["email"]!=email or old["submitted_at"]!=submitted or (old["client_id"] is not None and account is not None and old["client_id"]!=account):
+        db.rollback()
+        return jsonify(error="Response identity conflict; review manually"),409
+    if not old["reviewed_at"] and not created:
+        db.execute("""UPDATE jt_exam_attempts SET client_id=COALESCE(client_id,?), suggested_score=COALESCE(?,suggested_score)
+            WHERE form_id=? AND response_id=? AND reviewed_at IS NULL""",(account,candidate,TECH_EXAM_FORM_ID,rid))
+    db.commit()
+    return jsonify(status="received" if created else "already_received",matched=account is not None),201 if created else 200
+
+@bp.route("/admin/onboarding/exams")
+@admin_only
+def exam_dashboard():
+    config=exam_config()
+    attempts=_db().execute("""SELECT e.*,c.name FROM jt_exam_attempts e LEFT JOIN clients c ON c.id=e.client_id
+        WHERE e.form_id=? ORDER BY e.submitted_at DESC""",(TECH_EXAM_FORM_ID,)).fetchall()
+    participants=exam_participants(config)
+    return render_template("operations/exams.html",config=config,attempts=attempts,participants=participants)
+
+def exam_participants(config):
+    if not config:
+        return []
+    rows=_db().execute("""SELECT c.id,c.name,c.email,a.completed_at FROM jt_assignments a
+        JOIN clients c ON c.id=a.client_id WHERE a.lesson_id=? ORDER BY c.name""",(config["lesson_id"],)).fetchall()
+    results=[]
+    for row in rows:
+        attempts=_db().execute("""SELECT score,reviewed_at FROM jt_exam_attempts WHERE form_id=? AND client_id=?
+          ORDER BY submitted_at DESC""",(TECH_EXAM_FORM_ID,row["id"])).fetchall()
+        status="Passed" if row["completed_at"] else "Awaiting review" if any(not a["reviewed_at"] for a in attempts) else "Retake required" if attempts else "Not started"
+        results.append({**dict(row),"attempt_count":len(attempts),"status":status})
+    return results
+
+@bp.route("/admin/onboarding/exams/review",methods=["POST"])
+@admin_only
+def review_exam():
+    config=exam_config()
+    if not config: abort(409)
+    rid=request.form.get("response_id","")
+    db=_db()
+    attempt=db.execute("SELECT * FROM jt_exam_attempts WHERE form_id=? AND response_id=?",(TECH_EXAM_FORM_ID,rid)).fetchone()
+    if not attempt: abort(404)
+    if attempt["reviewed_at"]:
+        flash("This attempt has already been reviewed.")
+        return redirect(url_for(".exam_dashboard"))
+    account=assigned_exam_account(config,attempt["email"])
+    if account is None or (attempt["client_id"] is not None and account!=attempt["client_id"]):
+        flash("No unique matching assigned technician. Check the registered email and assignment.")
+        return redirect(url_for(".exam_dashboard"))
+    if request.form.get("confirm")!="yes": abort(400,"Confirm the final Google Forms grade.")
+    try:
+        score=exam_score(request.form.get("score"))
+    except ValueError as exc:
+        flash(str(exc));return redirect(url_for(".exam_dashboard"))
+    reviewed=now()
+    cur=db.execute("""UPDATE jt_exam_attempts SET client_id=?,score=?,reviewed_at=?,reviewer_id=?
+        WHERE form_id=? AND response_id=? AND reviewed_at IS NULL""",(account,score,reviewed,current_user.id,TECH_EXAM_FORM_ID,rid))
+    if cur.rowcount==1 and Decimal(score)==TECH_EXAM_MAX:
+        db.execute("""UPDATE jt_assignments SET completed_at=COALESCE(completed_at,?)
+           WHERE client_id=? AND lesson_id=?""",(reviewed,account,config["lesson_id"]))
+    db.commit()
+    flash("Reviewed result recorded. A score of 4/4 marks the assigned examination complete.")
+    return redirect(url_for(".exam_dashboard"))
+
+@bp.route("/admin/onboarding/exams/export.csv")
+@admin_only
+def export_exam_compliance():
+    from billing_exports import csv_safe
+    out=io.StringIO(newline="")
+    writer=csv.writer(out)
+    writer.writerow(["record_type","exam_version","name","email","status","score","maximum_score","attempt_count","submitted_at","reviewed_at","completed_at","response_id","reviewer_id"])
+    config=exam_config()
+    for p in exam_participants(config):
+        writer.writerow([csv_safe(v) for v in ["assignment","tech_competency_v1",p["name"],p["email"],p["status"],"",4,p["attempt_count"],"","",p["completed_at"] or "","",""]])
+    rows=_db().execute("""SELECT e.*,c.name FROM jt_exam_attempts e LEFT JOIN clients c ON c.id=e.client_id
+        WHERE e.form_id=? ORDER BY e.submitted_at DESC""",(TECH_EXAM_FORM_ID,)).fetchall()
+    for a in rows:
+        status="Awaiting review" if not a["reviewed_at"] else "Passed" if Decimal(a["score"])==TECH_EXAM_MAX else "Failed"
+        writer.writerow([csv_safe(v) for v in ["attempt","tech_competency_v1",a["name"] or "",a["email"],status,a["score"] or "",4,"",a["submitted_at"],a["reviewed_at"] or "","",a["response_id"],a["reviewer_id"] or ""]])
+    response=send_file(io.BytesIO(out.getvalue().encode("utf-8-sig")),mimetype="text/csv",as_attachment=True,download_name="technician-compliance.csv",max_age=0)
+    response.headers["Cache-Control"]="private, no-store"
+    return response
